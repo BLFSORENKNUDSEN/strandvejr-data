@@ -13,6 +13,10 @@
     .radar-panel{position:absolute;z-index:1000;top:14px;left:14px;right:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;pointer-events:none}
     .card{pointer-events:auto;background:rgba(255,255,255,.94);backdrop-filter:blur(8px);border-radius:10px;box-shadow:0 3px 16px rgba(0,0,0,.15);padding:8px 10px;color:#20242a}
     .time{font-weight:750;min-width:178px}
+    .freshness{font-size:12px;font-weight:650;line-height:1.35}
+    .freshness.good{background:#e8f4e9;color:#245b2d}
+    .freshness.warning{background:#fff3d6;color:#754c00}
+    .freshness.stale{background:#fee8e6;color:#94251d}
     .mode{font-weight:800;font-size:12px;letter-spacing:.02em}
     .mode.forecast{background:#fff3d6;color:#754c00}
     .mode.observation{background:#e7f3ff;color:#12507e}
@@ -41,6 +45,7 @@
     </div>
     <div class="card time" id="time">Henter radar...</div>
     <div class="card mode observation" id="mode">Observation</div>
+    <div class="card freshness" id="freshness" role="status">Kontrollerer radarens aktualitet...</div>
     <div class="card"><input id="slider" type="range" min="0" max="0" value="0" step="1" aria-label="Tidspunkt"></div>
   </div>
   <div class="legend" id="legend">
@@ -62,6 +67,43 @@
     let allFrames=[],frames=[],overlay=null,current=0,timer=null,playing=true,radarEnabled=true,historyMinutes=120;
     const slider=document.getElementById('slider'),timeEl=document.getElementById('time'),modeEl=document.getElementById('mode'),playBtn=document.getElementById('play'),radarBtn=document.getElementById('radarToggle'),legend=document.getElementById('legend'),rangeButtons=[...document.querySelectorAll('.rangeBtn')];
 
+    const freshnessEl=document.getElementById('freshness');
+    const REFRESH_MS=60*1000, STALE_MINUTES=30, REQUEST_TIMEOUT_MS=15*1000;
+    let refreshing=false, refreshFailed=false, manifestSignature='', forecastVersion='';
+    const frameKey=f=>f?(f.kind||'observation')+'|'+f.time:'';
+    const observations=()=>allFrames.filter(f=>(f.kind||'observation')==='observation');
+    const forecasts=()=>allFrames.filter(f=>f.kind==='forecast');
+    function updateFreshness(){
+      const now=Date.now(), obs=observations(), forecast=forecasts();
+      const lastObs=obs[obs.length-1], lastForecast=forecast[forecast.length-1];
+      let message, level;
+      if(!lastObs){
+        message=refreshFailed?'Radar kunne ikke hentes. Prøver igen automatisk.':'Kontrollerer radarens aktualitet...';
+        level=refreshFailed?'stale':'';
+      }else{
+        const age=Math.max(0,Math.floor((now-Date.parse(lastObs.time))/60000));
+        const expired=lastForecast&&Date.parse(lastForecast.time)<=now;
+        const old=now-Date.parse(lastObs.time)>=STALE_MINUTES*60000;
+        const remaining=lastForecast?Math.max(0,Math.ceil((Date.parse(lastForecast.time)-now)/60000)):0;
+        message='Seneste observation: '+localTime(lastObs.time)+' ('+age+' min gammel).';
+        if(old)message+=' FORÆLDEDE RADARDATA.';
+        if(!lastForecast)message+=' Prognose ikke tilgængelig.';
+        else if(expired)message+=' PROGNOSE UDLØBET.';
+        else message+=' Prognose gyldig til '+localTime(lastForecast.time)+' ('+remaining+' min tilbage).';
+        if(refreshFailed)message+=' Opdatering mislykkedes. Prøver igen.';
+        level=old||expired?'stale':refreshFailed||!lastForecast?'warning':'good';
+      }
+      if(freshnessEl.textContent!==message)freshnessEl.textContent=message;
+      freshnessEl.className='card freshness'+(level?' '+level:'');
+      if(frames[current])updateMode(frames[current],now);
+    }
+    function updateMode(f,now=Date.now()){
+      const isForecast=f.kind==='forecast';
+      const expired=isForecast&&Date.parse(f.time)<=now;
+      modeEl.textContent=isForecast?('Prognose +'+f.leadMinutes+' min'+(expired?' (udløbet)':'')):'Observation';
+      modeEl.classList.toggle('forecast',isForecast);
+      modeEl.classList.toggle('observation',!isForecast);
+    }
     function localTime(iso){return new Intl.DateTimeFormat('da-DK',{weekday:'short',hour:'2-digit',minute:'2-digit',day:'2-digit',month:'2-digit',timeZone:'Europe/Copenhagen'}).format(new Date(iso))}
     function rebuildFrames(minutes){
       const obs=allFrames.filter(f=>(f.kind||'observation')==='observation');
@@ -73,19 +115,80 @@
     }
     function showFrame(i){
       if(!frames.length)return;current=(i+frames.length)%frames.length;const f=frames[current];if(overlay){map.removeLayer(overlay);overlay=null}
-      if(radarEnabled){const [w,s,e,n]=f.bbox;overlay=L.imageOverlay(f.file,[[s,w],[n,e]],{opacity:f.kind==='forecast'?.72:.82,interactive:false,pane:'overlayPane'}).addTo(map)}
+      if(radarEnabled){const [w,s,e,n]=f.bbox;const url=f.kind==='forecast'&&forecastVersion?f.file+(f.file.includes('?')?'&':'?')+'v='+encodeURIComponent(forecastVersion):f.file;overlay=L.imageOverlay(url,[[s,w],[n,e]],{opacity:f.kind==='forecast'?.72:.82,interactive:false,pane:'overlayPane'}).addTo(map)}
       slider.value=current;timeEl.textContent=localTime(f.time);
-      const isForecast=f.kind==='forecast';modeEl.textContent=isForecast?`Prognose +${f.leadMinutes} min`:'Observation';modeEl.classList.toggle('forecast',isForecast);modeEl.classList.toggle('observation',!isForecast);
+      updateMode(f);
     }
     function applyHistory(minutes){historyMinutes=minutes;frames=rebuildFrames(minutes);slider.max=Math.max(0,frames.length-1);const lastObs=frames.map((f,i)=>[(f.kind||'observation')==='observation',i]).filter(x=>x[0]).pop();current=lastObs?lastObs[1]:frames.length-1;rangeButtons.forEach(btn=>btn.classList.toggle('active',Number(btn.dataset.minutes)===minutes));showFrame(current);if(playing)start()}
-    function start(){clearInterval(timer);if(!frames.length)return;timer=setInterval(()=>showFrame(current+1),700);playing=true;playBtn.textContent='Pause'}
+    function start(){clearInterval(timer);timer=null;playing=true;playBtn.textContent='Pause';if(frames.length)timer=setInterval(()=>showFrame(current+1),700)}
     function stop(){clearInterval(timer);timer=null;playing=false;playBtn.textContent='Afspil'}
     function setRadar(enabled){radarEnabled=enabled;radarBtn.textContent=enabled?'Radar til':'Radar fra';radarBtn.classList.toggle('active',enabled);radarBtn.classList.toggle('secondary',!enabled);legend.style.display=enabled?'block':'none';showFrame(current)}
     playBtn.addEventListener('click',()=>playing?stop():start());radarBtn.addEventListener('click',()=>setRadar(!radarEnabled));slider.addEventListener('input',e=>{stop();showFrame(Number(e.target.value))});rangeButtons.forEach(btn=>btn.addEventListener('click',()=>applyHistory(Number(btn.dataset.minutes))));
 
-    fetch('data/manifest.json',{cache:'no-store'}).then(r=>{if(!r.ok)throw new Error('manifest');return r.json()}).then(data=>{
-      allFrames=(data.frames||[]).slice().sort((a,b)=>new Date(a.time)-new Date(b.time));const bar=document.getElementById('legendbar');(data.legend||[]).forEach(item=>{const s=document.createElement('span');const [r,g,b,a]=item.rgba;s.style.background=`rgba(${r},${g},${b},${a/255})`;bar.appendChild(s)});if(!allFrames.length)throw new Error('ingen frames');applyHistory(historyMinutes);start()
-    }).catch(()=>{timeEl.textContent='Radar kunne ikke hentes';stop();radarBtn.disabled=true});
+    function validateManifest(data){
+      if(!data||!Array.isArray(data.frames)||!data.frames.length)throw new Error('ingen frames');
+      const next=data.frames.slice().sort((a,b)=>Date.parse(a.time)-Date.parse(b.time));
+      if(!next.every(f=>f&&Number.isFinite(Date.parse(f.time))&&typeof f.file==='string'&&f.file&&Array.isArray(f.bbox)&&f.bbox.length===4&&f.bbox.every(Number.isFinite)&&['observation','forecast'].includes(f.kind||'observation')))throw new Error('ugyldige frames');
+      if(!next.some(f=>(f.kind||'observation')==='observation'))throw new Error('ingen observationer');
+      return next;
+    }
+    function applyManifest(data){
+      const next=validateManifest(data);
+      const oldObs=observations().pop();
+      const newObs=next.filter(f=>(f.kind||'observation')==='observation').pop();
+      if(oldObs&&Date.parse(newObs.time)<Date.parse(oldObs.time))throw new Error('ældre manifest');
+      const signature=JSON.stringify([data.generated||'',next,data.legend||[]]);
+      if(signature===manifestSignature)return;
+      const previous=frames[current], wasLatest=oldObs&&frameKey(previous)===frameKey(oldObs);
+      const bar=document.getElementById('legendbar');
+      const legendItems=(Array.isArray(data.legend)?data.legend:[]).filter(item=>item&&Array.isArray(item.rgba)&&item.rgba.length===4&&item.rgba.every(Number.isFinite)).map(item=>{
+        const span=document.createElement('span');
+        const [r,g,b,a]=item.rgba;
+        span.style.background=`rgba(${r},${g},${b},${a/255})`;
+        return span;
+      });
+      allFrames=next;
+      manifestSignature=signature;
+      forecastVersion=data.generated||newObs.time;
+      bar.replaceChildren(...legendItems);
+      frames=rebuildFrames(historyMinutes);
+      slider.max=Math.max(0,frames.length-1);
+      const latestIndex=frames.findIndex(f=>frameKey(f)===frameKey(newObs));
+      let index=previous?frames.findIndex(f=>frameKey(f)===frameKey(previous)):-1;
+      if(!previous||(!playing&&wasLatest))index=latestIndex;
+      else if(index<0){
+        const sameKind=frames.map((f,i)=>({f,i})).filter(({f})=>(f.kind||'observation')===(previous.kind||'observation'));
+        if(sameKind.length)index=sameKind.reduce((best,item)=>Math.abs(Date.parse(item.f.time)-Date.parse(previous.time))<Math.abs(Date.parse(best.f.time)-Date.parse(previous.time))?item:best).i;
+        else index=latestIndex;
+      }
+      showFrame(index>=0?index:0);
+      if(playing&&!timer)start();
+    }
+    async function refreshManifest(){
+      if(refreshing)return;
+      refreshing=true;
+      const controller=new AbortController();
+      const deadline=setTimeout(()=>controller.abort(),REQUEST_TIMEOUT_MS);
+      try{
+        const response=await fetch('data/manifest.json?v='+Date.now(),{cache:'no-store',signal:controller.signal});
+        if(!response.ok)throw new Error('manifest');
+        applyManifest(await response.json());
+        refreshFailed=false;
+      }catch(error){
+        refreshFailed=true;
+        if(!allFrames.length)timeEl.textContent='Radar kunne ikke hentes';
+      }finally{
+        clearTimeout(deadline);
+        refreshing=false;
+        updateFreshness();
+      }
+    }
+    refreshManifest();
+    setInterval(refreshManifest,REFRESH_MS);
+    setInterval(updateFreshness,15*1000);
+    document.addEventListener('visibilitychange',()=>{
+      if(!document.hidden){updateFreshness();refreshManifest()}
+    });
   </script>
 </body>
 </html>
